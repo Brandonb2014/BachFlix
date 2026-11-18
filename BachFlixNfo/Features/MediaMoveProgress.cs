@@ -172,16 +172,35 @@ namespace BachFlixNfo.Features
 
         private void CopyAndRemove(FileInfo file, string target, byte[] buffer)
         {
+            // The size/time snapshot taken when the folder was scanned can be stale on an SMB share:
+            // the metadata cleanup (mkvpropedit) edits files seconds before the move, and the
+            // client's cached file info keeps the pre-edit write time until the file is opened.
+            file = FreshInfo(file.FullName);
             long expectedLength = file.Length;
             DateTime expectedWriteTime = file.LastWriteTimeUtc;
             CopyFile(file, target, buffer);
-            var current = new FileInfo(file.FullName);
+            var current = FreshInfo(file.FullName);
             if (current.Length != expectedLength || current.LastWriteTimeUtc != expectedWriteTime
                 || new FileInfo(target).Length != expectedLength)
                 throw new IOException("Source changed or destination verification failed; source retained: " + file.FullName);
             File.Delete(file.FullName);
             Clear();
             Log(tag + " Source file removed: " + Relative(file.FullName), ConsoleColor.Green);
+        }
+
+        /// <summary>
+        /// Reads a file's size and write time while holding a handle open, which makes the SMB
+        /// client fetch current values from the server instead of returning cached ones.
+        /// </summary>
+        private static FileInfo FreshInfo(string path)
+        {
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                var info = new FileInfo(path);
+                info.Refresh();
+                long ignored = info.Length; // FileInfo loads lazily; load while the handle is open.
+                return info;
+            }
         }
 
         private void CopyFile(FileInfo file, string target, byte[] buffer)
