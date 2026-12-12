@@ -22,6 +22,7 @@ $sources = @(
     'BachFlixNfo/Helpers/SheetHeaderMapping.cs',
     'BachFlixNfo/Features/TvEpisodeReview.cs',
     'BachFlixNfo/Features/TvShowDbUpdate.cs',
+    'BachFlixNfo/Features/TvShowPicks.cs',
     'tests/TvEpisodeReviewTests.cs'
 ) | ForEach-Object { Join-Path $repo $_ }
 $refArgs = $refs | ForEach-Object { "/reference:$_" }

@@ -205,7 +205,8 @@ namespace SheetsQuickstart
             plexSyncMetadataChoice,
             profileRequestProcessorChoice,
             rebuildWebMoviesChoice,
-            fullMovieHealthCheck;
+            fullMovieHealthCheck,
+            tvEpisodeHealthChoice;
 
         private static SheetsService _cachedSheetsService;
 
@@ -1166,6 +1167,8 @@ namespace SheetsQuickstart
             Type(fileHealthRunnerChoice + "- Scan Movies sheet for video File Health and write OK/BAD.", 0, 0, 1, "DarkYellow");
             fullMovieHealthCheck = "57s";
             Type(fullMovieHealthCheck + "- Check full video health for selected file/folder (no sheet update).", 0, 0, 1, "DarkYellow");
+            tvEpisodeHealthChoice = "57t";
+            Type(tvEpisodeHealthChoice + "- Scan TV Show episodes for video File Health (new/changed files only) and mark bad ones in the DB sheet.", 0, 0, 1, "DarkYellow");
             plexPopulateRatingKeysChoice = "58";
             Type(plexPopulateRatingKeysChoice + "- Populate missing Plex ratingKeys into Movies sheet and mark Quick Create (match by IMDB/TMDB).", 0, 0, 1, "DarkYellow");
             plexOverwriteRatingKeysChoice = "58o";
@@ -2181,10 +2184,8 @@ namespace SheetsQuickstart
                         plexToken = Console.ReadLine();
                     }
 
-                    Type("Movies library section id (Enter for 1): ", 0, 0, 0);
-                    string secStr = Console.ReadLine();
+                    // Movies library is always section 1; no prompt so unattended runs don't stall.
                     int sectionId = 1;
-                    if (!string.IsNullOrWhiteSpace(secStr)) int.TryParse(secStr, out sectionId);
 
                     PlexRatingKeySheetPopulator.Summary ratingKeySummary = PlexRatingKeySheetPopulator.Run(
                         sheetsService,
@@ -2311,6 +2312,13 @@ namespace SheetsQuickstart
                         SPREADSHEET_ID,
                         (t, msg, ind) => DisplayMessage(t, msg, ind),
                         options);
+                }
+                else if (choice.Equals(tvEpisodeHealthChoice))
+                {
+                    Console.WriteLine();
+                    DisplayMessage("info", "Scanning TV Show episodes for video File Health. Let's go!", 2);
+
+                    CheckTvEpisodeHealth();
                 }
                 else if (choice.Equals(fullMovieHealthCheck))
                 {
@@ -6558,7 +6566,7 @@ namespace SheetsQuickstart
                 @"\\LEO\LeoOutput",
                 @"\\MIKEY\MikeyOutput",
                 @"\\DONNY\DonnyOutput",
-                @"C:\Users\Brandon\Downloads\checked",
+                @"C:\Users\brand\Downloads\checked",
                 @"\\QUADPLEX\Other\Output"
             };
         }
@@ -6595,6 +6603,42 @@ namespace SheetsQuickstart
             DisplayMessage("info", "  - movie folders: ", 0); DisplayMessage("data", movieFolderCount.ToString());
             DisplayMessage("info", "TV shows found: ", 0); DisplayMessage("data", tvShowCount.ToString(), 2);
 
+            // 1b) Ask about TV shows that aren't in the DB sheet now, while you're here (the TV check itself runs after the long move).
+            HashSet<string> heldTvFolders;
+            List<string> tvFoldersThatAreMovies = AskAboutUnknownTvShows(tvShowFolders, dbSheetVariables, out heldTvFolders);
+            if (heldTvFolders.Count > 0)
+            {
+                DisplayMessage("warning", "Skipped, so they stay where they are this run (rename them, then run 55m again):");
+                foreach (string f in heldTvFolders) DisplayMessage("data", "  " + f);
+                Console.WriteLine();
+            }
+
+            // 1c) Folders saved as TV shows that you said are movies (e.g. a TV special): make them movie folders.
+            if (tvFoldersThatAreMovies.Count > 0 && TurnTvFoldersIntoMovies(tvFoldersThatAreMovies) > 0)
+            {
+                ScanReadyFoldersForMoviesAndTv(out movieFiles, out tvShowCount, out movieFolderCount, out movieLooseFileCount, out tvShowFolders);
+                totalMovies = movieFiles?.Count ?? 0;
+            }
+
+            // 1d) Movies already in the movie Working Areas that still don't have their sheet Clean Title as a name.
+            IList<IList<Object>> movieData = null;
+            try
+            {
+                movieData = CallGetData(movieSheetVariables, MOVIES_TITLE_RANGE, MOVIES_DATA_RANGE);
+                var unnamed = FindUnnamedMoviesInWorkingAreas(movieData);
+                if (unnamed.Count > 0)
+                {
+                    DisplayMessage("info", "Movies in the Working Areas that aren't named from the sheet yet: ", 0);
+                    DisplayMessage("data", unnamed.Count.ToString());
+                    foreach (string f in unnamed) movieFiles.Add(f);
+                    totalMovies = movieFiles.Count;
+                }
+            }
+            catch (Exception ex)
+            {
+                DisplayMessage("warning", "Could not check the movie Working Areas for unnamed movies: " + ex.Message);
+            }
+
             // 2) If there are movies, rename them FIRST (so prompts happen early)
             if (totalMovies > 0)
             {
@@ -6602,7 +6646,7 @@ namespace SheetsQuickstart
 
                 try
                 {
-                    IList<IList<Object>> movieData = CallGetData(movieSheetVariables, MOVIES_TITLE_RANGE, MOVIES_DATA_RANGE);
+                    if (movieData == null) movieData = CallGetData(movieSheetVariables, MOVIES_TITLE_RANGE, MOVIES_DATA_RANGE);
 
                     // rootDirectory is only used as a fallback display/path; moviePaths already include full paths
                     string rootDirectory = "(output folders)";
@@ -6625,7 +6669,7 @@ namespace SheetsQuickstart
 
             // 3) Move Movies and/or TV Shows to Working Areas (existing 55m logic)
             DisplayMessage("info", "Step 3/4: Moving output items to Working Areas...", 2);
-            MoveReadyVideosToWorkingAreas();
+            MoveReadyVideosToWorkingAreas(heldTvFolders);
 
             // 3b) TV episode check -> "TV Episode Review" sheet. Runs right after the move and BEFORE the
             // long movie processing, so the sheet is ready to review while movies are still being handled.
@@ -6640,6 +6684,7 @@ namespace SheetsQuickstart
             {
                 DisplayMessage("info", "TV episode check: no TV show folders found in the Working Areas.", 2);
             }
+            CleanUpTvEpisodeReview(CreateSheetsService);
 
             ProcessMoviesFromWorkingAreasThenCommit();
         }
@@ -6676,6 +6721,7 @@ namespace SheetsQuickstart
         private static void ApplyTvEpisodeReview(Dictionary<string, int> dbSheetVariables)
         {
             SheetsService sheets = CreateSheetsService();
+            CleanUpTvEpisodeReview(() => sheets);
             List<ReviewRow> rows;
             try { rows = TvEpisodeReview.ReadSheet(sheets, SPREADSHEET_ID); }
             catch (Exception ex) { DisplayMessage("error", "Could not read the review sheet: " + ex.Message); return; }
@@ -6788,13 +6834,7 @@ namespace SheetsQuickstart
                 else results[p.Row.SheetRow] = "share not reachable";
             }
 
-            bool go = false;
-            if (ready.Count > 0)
-            {
-                DisplayMessage("info", "Rename and move " + ready.Count + " episode(s) into the TV library? (y/n): ", 0);
-                go = (Console.ReadLine() ?? "").Trim().StartsWith("y", StringComparison.OrdinalIgnoreCase);
-                if (!go) DisplayMessage("warning", "Nothing was moved.");
-            }
+            bool go = ready.Count > 0;
 
             int moved = 0, failed = 0;
             string undoLog = null;
@@ -7056,6 +7096,17 @@ namespace SheetsQuickstart
             else DisplayMessage("info", "OK. Run 24 and n7 yourself when you're ready.");
         }
 
+        private static bool HasSeasonFolder(string showFolder)
+        {
+            return Directory.GetDirectories(showFolder).Any(d =>
+            {
+                string name = Path.GetFileName(d);
+                // StreamFab uses "S01"; FileBot/library uses "Season 01".
+                return Regex.IsMatch(name, @"^(Season\s*|S)\d+$", RegexOptions.IgnoreCase)
+                    || name.Equals("Specials", StringComparison.OrdinalIgnoreCase);
+            });
+        }
+
         // Working Area\<Service>\<Show>\Season NN\... across every TV share plus Other.
         // A show folder must contain an "S01" / "Season 01" / "Specials" folder, so movie folders
         // (which can have trickplay or extras subfolders) are never mistaken for shows.
@@ -7080,14 +7131,7 @@ namespace SheetsQuickstart
                     {
                         foreach (string show in Directory.GetDirectories(service))
                         {
-                            bool hasSeasons = Directory.GetDirectories(show).Any(d =>
-                            {
-                                string name = Path.GetFileName(d);
-                                // StreamFab uses "S01"; FileBot/library uses "Season 01".
-                                return Regex.IsMatch(name, @"^(Season\s*|S)\d+$", RegexOptions.IgnoreCase)
-                                    || name.Equals("Specials", StringComparison.OrdinalIgnoreCase);
-                            });
-                            if (hasSeasons) shows.Add(show);
+                            if (HasSeasonFolder(show)) shows.Add(show);
                         }
                     }
                 }
@@ -7099,6 +7143,251 @@ namespace SheetsQuickstart
             return shows;
         }
 
+        private static string TvShowPicksPath
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BachFlixNfo", "TvShowPicks.json"); }
+        }
+
+        // Every name a DB show is known by -> the show.
+        private static List<KeyValuePair<string, KnownTvShow>> LoadDbTvShows(Dictionary<string, int> dbSheetVariables)
+        {
+            IList<IList<Object>> dbData = CallGetData(dbSheetVariables, DB_TITLE_RANGE, DB_DATA_RANGE);
+            var dbKeys = new List<KeyValuePair<string, KnownTvShow>>();
+            foreach (var row in dbData ?? new List<IList<Object>>())
+            {
+                string tvdbId = GetSheetCell(row, dbSheetVariables, "TVDB ID").Trim();
+                if (tvdbId.Length == 0) continue;
+                string withYear = GetSheetCell(row, dbSheetVariables, "Clean Name with Year").Trim();
+                var show = new KnownTvShow
+                {
+                    TvdbId = tvdbId,
+                    Name = withYear.Length > 0 ? withYear : GetSheetCell(row, dbSheetVariables, "Clean Name").Trim()
+                };
+                foreach (string col in new[] { "Clean Name with Year", "Series Name", "Clean Name" })
+                {
+                    string value = GetSheetCell(row, dbSheetVariables, col).Trim();
+                    if (value.Length > 0) dbKeys.Add(new KeyValuePair<string, KnownTvShow>(value, show));
+                }
+            }
+            return dbKeys;
+        }
+
+        private static KnownTvShow FindDbTvShow(string name, List<KeyValuePair<string, KnownTvShow>> dbKeys)
+        {
+            bool ignoredYear;
+            var hits = MovieTitleMatcher.FindCandidates(name, dbKeys, kv => kv.Key, out ignoredYear)
+                .Select(kv => kv.Value).GroupBy(s => s.TvdbId).Select(g => g.First()).ToList();
+            // Only trust a single, unambiguous show. Anything else is asked about, not guessed.
+            return hits.Count == 1 ? hits[0] : null;
+        }
+
+        // 55m (Step 1b) - asks once which show each unknown TV folder is (about to be moved, or already waiting in the
+        // Working Areas) and remembers it. Never stops 55m.
+        // Returns the folders you said are movies ("m"), now or on an earlier run, so 55m can treat them as movies.
+        // heldFolders: output folders you skipped (Enter). 55m leaves them where they are this run, so you can fix
+        // them up (e.g. rename a TV special into a movie) and the next 55m picks them up.
+        private static List<string> AskAboutUnknownTvShows(List<string> outputShowFolders, Dictionary<string, int> dbSheetVariables,
+            out HashSet<string> heldFolders)
+        {
+            var movieFolders = new List<string>();
+            heldFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var skippedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var folders = (outputShowFolders ?? new List<string>()).Where(f =>
+                {
+                    try { return HasSeasonFolder(f); } catch { return false; }
+                }).Concat(FindTvShowFoldersInWorkingAreas()).ToList();
+                if (folders.Count == 0) return movieFolders;
+
+                var dbKeys = LoadDbTvShows(dbSheetVariables);
+                var dbShows = dbKeys.Select(kv => kv.Value).Distinct().ToList();
+                var picks = new TvShowPicks(TvShowPicksPath);
+                var tvdb = new TvdbApiCall.TvdbClient(() => LocalEnvironment.GetRequired("TVDB_API_KEY"));
+                Func<string, string, string> withYear = (name, year) =>
+                    string.IsNullOrWhiteSpace(year) || Regex.IsMatch(name, @"\(\d{4}\)\s*$") ? name : name + " (" + year + ")";
+
+                var asked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string folder in folders)
+                {
+                    string folderName = Path.GetFileName(folder.TrimEnd('\\', '/'));
+                    if (picks.IsMovie(folderName)) { movieFolders.Add(folder); continue; }
+                    if (picks.Contains(folderName) || asked.Contains(folderName)) continue;
+                    List<string> files;
+                    try { files = TvEpisodeShadowRun.EpisodeFiles(folder); } catch { continue; }
+                    if (files.Count == 0) continue;
+                    if (TvEpisodeShadowRun.ResolveShow(folderName, files, n => FindDbTvShow(n, dbKeys), null, (kind, message) => { }) != null) continue;
+
+                    asked.Add(folderName);
+                    Console.WriteLine();
+                    picks.Ask(folderName, files, dbShows,
+                        title => tvdb.SearchSeries(title, 6).Select(r => new KnownTvShow
+                        {
+                            TvdbId = (string)r["tvdb_id"] ?? "",
+                            Name = withYear((string)(r["translations"] as JObject)?["eng"] ?? (string)r["name"] ?? "", (string)r["year"])
+                        }).Where(s => s.TvdbId.Length > 0 && s.Name.Length > 0).ToList(),
+                        idOrSlug =>
+                        {
+                            string id = tvdb.GetSeriesId(idOrSlug);
+                            var details = tvdb.GetSeriesDetails(id)["data"];
+                            string aired = (string)details["firstAired"] ?? "";
+                            return new KnownTvShow { TvdbId = id, Name = withYear((string)details["seriesName"], aired.Length >= 4 ? aired.Substring(0, 4) : "") };
+                        },
+                        (kind, message) => DisplayMessage(kind, message), Console.ReadLine);
+                    if (picks.IsMovie(folderName)) movieFolders.Add(folder);
+                    else if (!picks.Contains(folderName)) skippedNames.Add(folderName);
+                }
+                if (asked.Count > 0) Console.WriteLine();
+            }
+            catch (Exception ex)
+            {
+                DisplayMessage("warning", "Could not ask about unknown TV shows (55m will continue): " + ex.Message, 2);
+            }
+
+            foreach (string folder in outputShowFolders ?? new List<string>())
+            {
+                if (skippedNames.Contains(Path.GetFileName(folder.TrimEnd('\\', '/')))) heldFolders.Add(folder.TrimEnd('\\', '/'));
+            }
+            return movieFolders;
+        }
+
+        private static bool IsVideoFile(string path)
+        {
+            string ext = Path.GetExtension(path) ?? "";
+            return new[] { ".mp4", ".mkv", ".m4v", ".avi", ".webm" }.Any(e => ext.Equals(e, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 55m (Step 1c) - a folder saved as a TV show (Show\S01\episode.mkv) that you said is a movie: pull its files up
+        // out of the season folder so it is a normal movie folder. One sitting in a TV Working Area is then moved to the
+        // movie Working Area for its letter. Returns how many folders were changed. Never stops 55m.
+        private static int TurnTvFoldersIntoMovies(IEnumerable<string> folders)
+        {
+            int changed = 0;
+            var tvWorkingRoots = DriveMapping.GetTvWorkingAreaRoots();
+
+            foreach (string folder in folders.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                string folderName = Path.GetFileName(folder.TrimEnd('\\', '/'));
+                try
+                {
+                    if (!Directory.Exists(folder)) continue;
+
+                    var nested = Directory.GetFiles(folder, "*", SearchOption.AllDirectories)
+                        .Where(f => !string.Equals(Path.GetDirectoryName(f), folder.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    var allVideos = Directory.GetFiles(folder, "*", SearchOption.AllDirectories)
+                        .Where(f => IsVideoFile(f) && !IsTrailerFileName(Path.GetFileNameWithoutExtension(f)))
+                        .ToList();
+
+                    if (allVideos.Count != 1)
+                    {
+                        DisplayMessage("warning", "[MOVIE] '" + folderName + "' has " + allVideos.Count + " videos, so it was left as a TV show. Make it one movie by hand.");
+                        continue;
+                    }
+
+                    var clashes = nested.Where(f => File.Exists(Path.Combine(folder, Path.GetFileName(f)))).ToList();
+                    if (nested.Select(Path.GetFileName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != nested.Count || clashes.Count > 0)
+                    {
+                        DisplayMessage("warning", "[MOVIE] '" + folderName + "' has files with the same name in different folders, so it was left as a TV show.");
+                        continue;
+                    }
+
+                    foreach (string f in nested)
+                        File.Move(f, Path.Combine(folder, Path.GetFileName(f)));
+
+                    foreach (string dir in Directory.GetDirectories(folder, "*", SearchOption.AllDirectories).OrderByDescending(d => d.Length))
+                    {
+                        if (!Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+                    }
+
+                    DisplayMessage("success", "[MOVIE] '" + folderName + "' is now a movie folder.");
+                    changed++;
+
+                    // Working Area\<Service>\<Folder> on a TV share -> the movie Working Area for its letter.
+                    string serviceFolder = Path.GetDirectoryName(folder.TrimEnd('\\', '/'));
+                    string workingRoot = Path.GetDirectoryName(serviceFolder ?? "");
+                    if (workingRoot == null || !tvWorkingRoots.Any(r => string.Equals(r.TrimEnd('\\'), workingRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)))
+                        continue;
+
+                    string label;
+                    string movieRoot = DriveMapping.GetMovieWorkingAreaRoot(GetSortLetter(folderName), out label);
+                    string dest = Path.Combine(movieRoot, Path.GetFileName(serviceFolder), folderName);
+                    if (Directory.Exists(dest))
+                    {
+                        DisplayMessage("warning", "[MOVIE] Not moved, already there: " + dest);
+                        continue;
+                    }
+                    EnsureDirectory(Path.GetDirectoryName(dest));
+                    DisplayMessage("info", "[MOVIE] Moving to " + label + ": ", 0);
+                    DisplayMessage("data", dest);
+                    MediaMoveProgress.Move(folder, dest, 1, 1, true);
+                }
+                catch (Exception ex)
+                {
+                    DisplayMessage("warning", "[MOVIE] Could not turn '" + folderName + "' into a movie (55m will continue): " + ex.Message);
+                }
+            }
+            return changed;
+        }
+
+        // Movie videos already in the movie Working Areas whose name isn't a Clean Title in the Movies sheet yet
+        // (e.g. moved there by hand, or by an earlier 55m as a TV show). The commit step finds sheet rows by exact
+        // Clean Title, so these go through the rename step first or they'd sit there forever.
+        private static List<string> FindUnnamedMoviesInWorkingAreas(IList<IList<object>> movieData)
+        {
+            var found = new List<string>();
+            int cleanTitleIdx;
+            if (!movieSheetVariables.TryGetValue(CLEAN_TITLE, out cleanTitleIdx) || cleanTitleIdx < 0) return found;
+
+            var cleanTitles = new HashSet<string>(
+                movieData.Where(r => r.Count > cleanTitleIdx)
+                    .Select(r => r[cleanTitleIdx]?.ToString()?.Trim() ?? "")
+                    .Where(t => t.Length > 0),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (string root in DriveMapping.GetMovieWorkingAreaRoots())
+            {
+                try
+                {
+                    if (!Directory.Exists(root)) continue;
+                    foreach (string service in Directory.GetDirectories(root))
+                    {
+                        foreach (string movieFolder in Directory.GetDirectories(service))
+                        {
+                            if (HasSeasonFolder(movieFolder)) continue; // a TV show waiting on Other
+                            found.AddRange(Directory.GetFiles(movieFolder, "*", SearchOption.TopDirectoryOnly)
+                                .Where(f => IsVideoFile(f)
+                                    && !IsTrailerFileName(Path.GetFileNameWithoutExtension(f))
+                                    && !cleanTitles.Contains(Path.GetFileNameWithoutExtension(f))));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DisplayMessage("warning", "Could not scan movie Working Area " + root + " | " + ex.Message);
+                }
+            }
+            return found;
+        }
+
+        // Drops review rows whose file is gone (moved or renamed by hand, e.g. with FileBot), including rows with an X in Skip.
+        private static void CleanUpTvEpisodeReview(Func<SheetsService> sheets)
+        {
+            try
+            {
+                DisplayMessage("info", "Checking the '" + TvEpisodeReview.SheetName + "' sheet for files that are no longer there...");
+                var removed = TvEpisodeReview.RemoveGoneRows(sheets(), SPREADSHEET_ID);
+                if (removed.Count == 0) return;
+                DisplayMessage("success", "Removed " + removed.Count + " row(s) whose file was already moved or renamed:");
+                foreach (var r in removed.Take(15)) DisplayMessage("data", "  " + r.OriginalTitle);
+                if (removed.Count > 15) DisplayMessage("data", "  ...and " + (removed.Count - 15) + " more");
+            }
+            catch (Exception ex)
+            {
+                DisplayMessage("warning", "Could not clean up the review sheet: " + ex.Message);
+            }
+        }
+
         // 55m (Step 2b) - TV episode name check, SHADOW MODE.
         // Works out what every recorded episode WOULD be renamed to (title first, number second)
         // and writes a CSV report. Never renames or moves anything, and never stops 55m.
@@ -7106,40 +7395,15 @@ namespace SheetsQuickstart
         {
             try
             {
-                IList<IList<Object>> dbData = CallGetData(dbSheetVariables, DB_TITLE_RANGE, DB_DATA_RANGE);
-                var dbKeys = new List<KeyValuePair<string, KnownTvShow>>();
-                foreach (var row in dbData ?? new List<IList<Object>>())
-                {
-                    string tvdbId = GetSheetCell(row, dbSheetVariables, "TVDB ID").Trim();
-                    if (tvdbId.Length == 0) continue;
-                    string withYear = GetSheetCell(row, dbSheetVariables, "Clean Name with Year").Trim();
-                    var show = new KnownTvShow
-                    {
-                        TvdbId = tvdbId,
-                        Name = withYear.Length > 0 ? withYear : GetSheetCell(row, dbSheetVariables, "Clean Name").Trim()
-                    };
-                    foreach (string col in new[] { "Clean Name with Year", "Series Name", "Clean Name" })
-                    {
-                        string value = GetSheetCell(row, dbSheetVariables, col).Trim();
-                        if (value.Length > 0) dbKeys.Add(new KeyValuePair<string, KnownTvShow>(value, show));
-                    }
-                }
-
-                KnownTvShow FindShow(string folderName)
-                {
-                    bool ignoredYear;
-                    var hits = MovieTitleMatcher.FindCandidates(folderName, dbKeys, kv => kv.Key, out ignoredYear)
-                        .Select(kv => kv.Value).GroupBy(s => s.TvdbId).Select(g => g.First()).ToList();
-                    // Only trust a single, unambiguous show. Anything else is reported, not guessed.
-                    return hits.Count == 1 ? hits[0] : null;
-                }
+                var dbKeys = LoadDbTvShows(dbSheetVariables);
+                var picks = new TvShowPicks(TvShowPicksPath);
 
                 var tvdb = new TvdbApiCall.TvdbClient(() => LocalEnvironment.GetRequired("TVDB_API_KEY"));
                 string reportDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "BachFlixNfo Logs", "TV Episode Check");
 
                 // English titles: StreamFab names files in English even for anime.
-                var summary = TvEpisodeShadowRun.Run(tvShowFolders, FindShow, id => tvdb.GetOfficialEpisodes(id, "eng"),
-                    (kind, message) => DisplayMessage(kind, message), reportDir);
+                var summary = TvEpisodeShadowRun.Run(tvShowFolders, name => FindDbTvShow(name, dbKeys), id => tvdb.GetOfficialEpisodes(id, "eng"),
+                    (kind, message) => DisplayMessage(kind, message), reportDir, picks.Find);
 
                 Console.WriteLine();
                 DisplayMessage("info", "TV episode check (shadow mode) - nothing was renamed:");
@@ -7148,7 +7412,7 @@ namespace SheetsQuickstart
                 DisplayMessage("error", "  Red (would hold for review): " + summary.Red);
                 DisplayMessage("info", "  Episode numbers corrected by title: " + summary.Corrected);
                 if (summary.UnknownShows > 0)
-                    DisplayMessage("warning", "  Shows not found in DB sheet: " + summary.UnknownShows);
+                    DisplayMessage("warning", "  Shows not found in DB sheet: " + summary.UnknownShows + " (the next 55m asks about them at the start)");
                 if (!string.IsNullOrWhiteSpace(summary.ReportPath))
                 {
                     DisplayMessage("info", "  Report: ", 0);
@@ -7160,8 +7424,11 @@ namespace SheetsQuickstart
                 {
                     try
                     {
-                        int added = TvEpisodeReview.AddResults(CreateSheetsService(), SPREADSHEET_ID, summary.Rows);
+                        int refreshed;
+                        int added = TvEpisodeReview.AddResults(CreateSheetsService(), SPREADSHEET_ID, summary.Rows, out refreshed);
                         DisplayMessage("success", "  Added " + added + " new episode(s) to the '" + TvEpisodeReview.SheetName + "' sheet (episodes already listed were left as they are).");
+                        if (refreshed > 0)
+                            DisplayMessage("success", "  Updated " + refreshed + " 'show not found' row(s) now that their show matches.");
                         DisplayMessage("info", "  Review the sheet (yellow/red are pre-marked Skip = X), then run " + applyTvEpisodeReviewChoice + " to rename and move the approved ones.");
                     }
                     catch (Exception ex)
@@ -7300,7 +7567,7 @@ namespace SheetsQuickstart
 
         // 55m - Move output folders from recording PCs to Working Areas
         // =============================================================
-        private static void MoveReadyVideosToWorkingAreas()
+        private static void MoveReadyVideosToWorkingAreas(HashSet<string> heldFolders = null)
         {
             // Recording PCs (source)
             string[] readyRoots = Get55mSourceRoots();
@@ -7496,6 +7763,15 @@ namespace SheetsQuickstart
                                 if (string.IsNullOrWhiteSpace(folderName))
                                 {
                                     skippedCount++;
+                                    continue;
+                                }
+
+                                // You skipped this one at the "Which show is it?" question: leave it where it is.
+                                if (heldFolders != null && heldFolders.Contains(folder.TrimEnd('\\', '/')))
+                                {
+                                    skippedCount++;
+                                    DisplayMessage("warning", "Skipped (left where it is): ", 0);
+                                    DisplayMessage("data", folderName);
                                     continue;
                                 }
 

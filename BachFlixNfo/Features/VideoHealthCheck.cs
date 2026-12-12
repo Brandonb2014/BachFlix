@@ -5,6 +5,7 @@ using System.IO;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Threading;
 
 namespace BachFlixNfo.Features
 {
@@ -268,7 +269,12 @@ namespace BachFlixNfo.Features
             bool hadErrors;
             string errors;
             int exitCode = RunFfmpegFullScan(videoPath, out hadErrors, out errors);
+            return BuildResult(videoPath, exitCode, errors);
+        }
 
+        private static VideoHealthResult BuildResult(string videoPath, int exitCode, string errors)
+        {
+            bool hadErrors = !string.IsNullOrWhiteSpace(errors);
             VideoHealthResult result = new VideoHealthResult
             {
                 VideoPath = videoPath,
@@ -281,6 +287,87 @@ namespace BachFlixNfo.Features
             FillMatchedPatterns(result);
 
             return result;
+        }
+
+        private static ProcessStartInfo FullScanStartInfo(string videoPath)
+        {
+            return new ProcessStartInfo
+            {
+                FileName = "ffmpeg",
+                Arguments = "-v error -nostdin -nostats -stats_period 1 -progress pipe:1 -i \"" + videoPath + "\" -f null -",
+                UseShellExecute = false,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true,
+                StandardErrorEncoding = Encoding.UTF8,
+                StandardOutputEncoding = Encoding.UTF8
+            };
+        }
+
+        /// <summary>
+        /// Throws a clear error when FFmpeg can't be started.
+        /// </summary>
+        internal static void RequireFfmpeg()
+        {
+            try
+            {
+                using (var process = Process.Start(new ProcessStartInfo { FileName = "ffmpeg", Arguments = "-v error -version", UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true }))
+                {
+                    process.StandardOutput.ReadToEnd();
+                    process.WaitForExit();
+                }
+            }
+            catch (System.ComponentModel.Win32Exception ex) { throw new InvalidOperationException("ffmpeg could not be started: " + ex.Message, ex); }
+        }
+
+        private static readonly TimeSpan StallLimit = TimeSpan.FromMinutes(10);
+
+        /// <summary>
+        /// The same full scan and classification without console output, so several can run at once.
+        /// Cancelling kills FFmpeg and throws; so does making no progress for 10 minutes.
+        /// </summary>
+        internal static VideoHealthResult AnalyzeVideoFileQuietly(string videoPath, CancellationToken cancellation)
+        {
+            return AnalyzeVideoFileQuietly(videoPath, cancellation, null);
+        }
+
+        /// <param name="checkedSeconds">Called with how far into the video FFmpeg has read, in seconds.</param>
+        internal static VideoHealthResult AnalyzeVideoFileQuietly(string videoPath, CancellationToken cancellation, Action<double> checkedSeconds)
+        {
+            var errors = new StringBuilder();
+            using (var stalled = new CancellationTokenSource(StallLimit))
+            using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, stalled.Token))
+            using (var process = new Process { StartInfo = FullScanStartInfo(videoPath) })
+            {
+                process.ErrorDataReceived += (sender, e) => { if (!string.IsNullOrEmpty(e.Data)) errors.AppendLine(e.Data); };
+                process.Start();
+                try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+                process.BeginErrorReadLine();
+                using (stop.Token.Register(() =>
+                {
+                    try { process.Kill(); }
+                    catch (InvalidOperationException) { }
+                    catch (System.ComponentModel.Win32Exception) { }
+                }))
+                {
+                    string line, position = null;
+                    while ((line = process.StandardOutput.ReadLine()) != null)
+                        if (line.StartsWith("out_time_us=", StringComparison.Ordinal) && line != position)
+                        {
+                            position = line;
+                            stalled.CancelAfter(StallLimit);
+                            double micros;
+                            if (checkedSeconds != null && double.TryParse(line.Substring(12), NumberStyles.Float, CultureInfo.InvariantCulture, out micros) && micros >= 0)
+                                checkedSeconds(micros / 1000000.0);
+                        }
+                    process.WaitForExit();
+                }
+                cancellation.ThrowIfCancellationRequested();
+                if (stalled.IsCancellationRequested) throw new TimeoutException("FFmpeg made no progress for " + StallLimit.TotalMinutes + " minutes.");
+                return BuildResult(videoPath, process.ExitCode, errors.ToString().Trim());
+            }
         }
 
         /// <summary>
@@ -307,17 +394,7 @@ namespace BachFlixNfo.Features
             Console.WriteLine("[FFMPEG] FULL SCAN: " + Path.GetFileName(videoPath));
             double? duration = FfmpegHealthProgress.ReadDuration(videoPath);
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = "ffmpeg",
-                Arguments = "-v error -nostdin -nostats -stats_period 1 -progress pipe:1 -i \"" + videoPath + "\" -f null -",
-                UseShellExecute = false,
-                RedirectStandardError = true,
-                RedirectStandardOutput = true,
-                CreateNoWindow = true,
-                StandardErrorEncoding = Encoding.UTF8,
-                StandardOutputEncoding = Encoding.UTF8
-            };
+            var psi = FullScanStartInfo(videoPath);
 
             StringBuilder errorBuilder = new StringBuilder();
 

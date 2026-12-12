@@ -103,6 +103,7 @@
     <Compile Include="Features\TvEpisodeShadowRun.cs" />
     <Compile Include="Features\TvEpisodeReview.cs" />
     <Compile Include="Features\TvShowDbUpdate.cs" />
+    <Compile Include="Features\TvShowPicks.cs" />
     <Compile Include="Features\FileBotSubtitleNaming.cs" />
     <Compile Include="Features\YtDlpTrailerDownloader.cs" />
     <Compile Include="Features\AudioCensorRunner.cs" />
@@ -123,6 +124,8 @@
     <Compile Include="Features\ProfanityDictionary.cs" />
     <Compile Include="Features\VideoHealthCheck.cs" />
     <Compile Include="Features\VideoHealthSheetRunner.cs" />
+    <Compile Include="Features\TvEpisodeHealth.cs" />
+    <Compile Include="Features\TvEpisodeHealthSheetRunner.cs" />
     <Compile Include="Features\SubtitleScanner.cs" />
     <Compile Include="Features\WhisperAlignmentService.cs" />
     <Compile Include="Helpers\BachFlixLog.cs" />

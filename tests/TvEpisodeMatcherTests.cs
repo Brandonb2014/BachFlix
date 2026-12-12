@@ -238,6 +238,22 @@ internal static class TvEpisodeMatcherTests
             Check(summary.Files == 3 && summary.Green == 2 && summary.Red == 1 && summary.Corrected == 1, "shadow counts: G" + summary.Green + " Y" + summary.Yellow + " R" + summary.Red + " C" + summary.Corrected);
             Check(summary.UnknownShows == 1, "unknown show counted");
             Check(summary.ReportPath != null && File.ReadAllText(summary.ReportPath).Contains("Show (2020) - S01E02 - The Long Night.mkv"), "report has proposed name");
+
+            // Folder keeps the bare name, files were renamed with FileBot.
+            string bareDir = Path.Combine(root, "Show");
+            Directory.CreateDirectory(Path.Combine(bareDir, "S01"));
+            File.WriteAllText(Path.Combine(bareDir, "S01", "Show (US) (2020) - S01E02 - The Long Night.mkv"), "x");
+            Func<string, KnownTvShow> byName = name => name == "Show (US) (2020)" || name == "Show (US) (2021)" ? new KnownTvShow { TvdbId = "123", Name = "Show (US) (2020)" } : null;
+            var byFile = TvEpisodeShadowRun.Run(new[] { bareDir }, byName, id => raw, (kind, msg) => { }, null);
+            Check(byFile.UnknownShows == 0 && byFile.Rows[0].TvdbId == "123", "show found from FileBot file names");
+
+            File.Move(Path.Combine(bareDir, "S01", "Show (US) (2020) - S01E02 - The Long Night.mkv"), Path.Combine(bareDir, "S01", "Show (US) (2021) - S01E02 - The Long Night.mkv"));
+            var wrongYear = TvEpisodeShadowRun.Run(new[] { bareDir }, byName, id => raw, (kind, msg) => { }, null);
+            Check(wrongYear.UnknownShows == 1, "a different year in the file name is not matched");
+
+            File.WriteAllText(Path.Combine(bareDir, "S01", "Other (2019) - S01E03 - Angels.mkv"), "x");
+            Check(TvEpisodeShadowRun.ShowNameFromFiles(Directory.GetFiles(Path.Combine(bareDir, "S01"))) == null, "files naming two shows are not trusted");
+            Check(TvEpisodeShadowRun.ShowNameFromFiles(new[] { @"S01\Show () - S01E01 - Pilot.mkv" }) == null, "StreamFab empty-year name is not a show name");
         }
         finally
         {

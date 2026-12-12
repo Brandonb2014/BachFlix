@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 
 namespace BachFlixNfo.Features
@@ -37,13 +38,81 @@ namespace BachFlixNfo.Features
     internal static class TvEpisodeShadowRun
     {
         internal static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".ts", ".avi", ".mov", ".wmv" };
+        // Rows on the sheet can carry older wording after the prefix, so match on the prefix.
+        internal const string ShowNotFoundPrefix = "show not found in DB sheet";
+        internal const string ShowNotFoundReason = ShowNotFoundPrefix + " (55m asks you to pick it at the start)";
+
+        // FileBot names: "Show (US) (2019) - S01E01 - Title". The year is required so StreamFab's "Show () - ..." never counts.
+        private static readonly Regex FileBotShowName = new Regex(@"^(?<show>.+?\(\d{4}\))\s+-\s+S\d{1,2}E\d{1,3}", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex TrailingYear = new Regex(@"\((?<year>\d{4})\)\s*$", RegexOptions.Compiled);
+
+        // The show name when every video file agrees on one FileBot-style name, otherwise null.
+        internal static string ShowNameFromFiles(IEnumerable<string> files)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string file in files)
+            {
+                var match = FileBotShowName.Match(Path.GetFileNameWithoutExtension(file) ?? "");
+                if (!match.Success) return null;
+                names.Add(match.Groups["show"].Value.Trim());
+            }
+            return names.Count == 1 ? names.First() : null;
+        }
+
+        // The lookup can fall back to ignoring years. A file name that states a different year is a different show.
+        private static bool YearsConflict(string fileShow, string knownName)
+        {
+            var fileYear = TrailingYear.Match(fileShow ?? "");
+            var knownYear = TrailingYear.Match(knownName ?? "");
+            return fileYear.Success && knownYear.Success && fileYear.Groups["year"].Value != knownYear.Groups["year"].Value;
+        }
+
+        // Episode videos under a show folder, trailers left out.
+        internal static List<string> EpisodeFiles(string showFolder)
+        {
+            return Directory.GetFiles(showFolder, "*.*", SearchOption.AllDirectories)
+                .Where(f => VideoExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                .Where(f => Path.GetFileNameWithoutExtension(f).IndexOf("trailer", StringComparison.OrdinalIgnoreCase) < 0)
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        // Folder name in the DB, then the FileBot name on its files, then the show picked for this folder earlier. Null = unknown.
+        internal static KnownTvShow ResolveShow(string folderName, IList<string> files,
+            Func<string, KnownTvShow> findShow, Func<string, KnownTvShow> pickedShow, Action<string, string> log)
+        {
+            KnownTvShow show = null;
+            try { show = findShow(folderName); } catch (Exception ex) { log("warning", "[TV check] Show lookup failed for " + folderName + " | " + ex.Message); }
+            if (show != null && !string.IsNullOrWhiteSpace(show.TvdbId)) return show;
+
+            // The folder can keep StreamFab's bare name after the files were renamed with FileBot.
+            string fileShow = ShowNameFromFiles(files);
+            if (fileShow != null && !fileShow.Equals(folderName, StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var byFileName = findShow(fileShow);
+                    if (byFileName != null && !string.IsNullOrWhiteSpace(byFileName.TvdbId) && !YearsConflict(fileShow, byFileName.Name))
+                    {
+                        log("info", "[TV check] " + folderName + " matched by its file names: " + fileShow);
+                        return byFileName;
+                    }
+                }
+                catch (Exception ex) { log("warning", "[TV check] Show lookup failed for " + fileShow + " | " + ex.Message); }
+            }
+
+            var picked = pickedShow == null ? null : pickedShow(folderName);
+            if (picked == null || string.IsNullOrWhiteSpace(picked.TvdbId) || YearsConflict(fileShow, picked.Name)) return null;
+            log("info", "[TV check] " + folderName + " = " + picked.Name + " (you picked this show)");
+            return picked;
+        }
 
         public static ShadowRunSummary Run(
             IEnumerable<string> showFolders,
             Func<string, KnownTvShow> findShow,
             Func<string, IList<JObject>> getTvdbEpisodes,
             Action<string, string> log,   // (kind, message): kind is info / success / warning / error / data
-            string reportDirectory)
+            string reportDirectory,
+            Func<string, KnownTvShow> pickedShow = null)   // folder name -> show the user picked for it
         {
             var summary = new ShadowRunSummary();
             var episodeCache = new Dictionary<string, IList<TvdbEpisodeInfo>>(StringComparer.OrdinalIgnoreCase);
@@ -55,10 +124,7 @@ namespace BachFlixNfo.Features
                 List<string> files;
                 try
                 {
-                    files = Directory.GetFiles(showFolder, "*.*", SearchOption.AllDirectories)
-                        .Where(f => VideoExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                        .Where(f => Path.GetFileNameWithoutExtension(f).IndexOf("trailer", StringComparison.OrdinalIgnoreCase) < 0)
-                        .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+                    files = EpisodeFiles(showFolder);
                 }
                 catch (Exception ex)
                 {
@@ -67,15 +133,14 @@ namespace BachFlixNfo.Features
                 }
                 if (files.Count == 0) continue;
 
-                KnownTvShow show = null;
-                try { show = findShow(folderName); } catch (Exception ex) { log("warning", "[TV check] Show lookup failed for " + folderName + " | " + ex.Message); }
+                KnownTvShow show = ResolveShow(folderName, files, findShow, pickedShow, log);
 
                 IList<TvdbEpisodeInfo> tvdb = null;
                 string showProblem = null;
                 if (show == null || string.IsNullOrWhiteSpace(show.TvdbId))
                 {
                     summary.UnknownShows++;
-                    showProblem = "show not found in DB sheet (would ask you to pick it on TVDB once)";
+                    showProblem = ShowNotFoundReason;
                 }
                 else if (!episodeCache.TryGetValue(show.TvdbId, out tvdb))
                 {

@@ -85,6 +85,51 @@ namespace BachFlixNfo.Features
             return result;
         }
 
+        // Rows still parked as "show not found" whose show can now be matched: sheet row -> fresh values (Headers order).
+        // A row with a New Title you typed is never replaced. Skip does not matter: without a New Title the row cannot be applied.
+        public static Dictionary<int, IList<object>> RefreshedRows(IEnumerable<ShadowEpisodeRow> checkedRows, IEnumerable<ReviewRow> existing)
+        {
+            int pathCol = Array.IndexOf(Headers, "Full Path");
+            var fresh = NewRows(checkedRows.Where(r => r.Match.Reason != TvEpisodeShadowRun.ShowNotFoundReason), new List<string>())
+                .ToDictionary(v => (string)v[pathCol], StringComparer.OrdinalIgnoreCase);
+            var result = new Dictionary<int, IList<object>>();
+            foreach (var row in existing)
+            {
+                if (row.NewTitle.Length > 0) continue;
+                if (!row.Why.StartsWith(TvEpisodeShadowRun.ShowNotFoundPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                IList<object> values;
+                if (fresh.TryGetValue(NormalizePath(row.FullPath), out values)) result[row.SheetRow] = values;
+            }
+            return result;
+        }
+
+        // True only when the recorded file is certainly gone: its Working Area (or share) is reachable and the file isn't there.
+        public static bool IsGone(string fullPath, Func<string, bool> fileExists, Func<string, bool> folderExists)
+        {
+            string path = NormalizePath(fullPath);
+            if (path.Length == 0 || fileExists(path)) return false;
+            string root;
+            try { root = Path.GetPathRoot(path); } catch { return false; }
+            if (string.IsNullOrEmpty(root)) return false;
+            const string marker = "\\Working Area\\";
+            int i = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            string mustExist = i >= 0 ? path.Substring(0, i + marker.Length - 1) : root;
+            return folderExists(mustExist) && !fileExists(path);
+        }
+
+        // Removes rows (X in Skip or not) whose recorded file was moved, renamed or deleted by hand. Returns the removed rows.
+        public static List<ReviewRow> RemoveGoneRows(SheetsService sheets, string spreadsheetId)
+        {
+            var gone = new HashSet<string>(ReadSheet(sheets, spreadsheetId)
+                .Where(r => IsGone(r.FullPath, File.Exists, Directory.Exists))
+                .Select(r => NormalizePath(r.FullPath)), StringComparer.OrdinalIgnoreCase);
+            if (gone.Count == 0) return new List<ReviewRow>();
+            // Checking files takes a while; read again so the row numbers are current even if you sorted or edited the sheet.
+            var rows = ReadSheet(sheets, spreadsheetId).Where(r => gone.Contains(NormalizePath(r.FullPath))).ToList();
+            WriteBack(sheets, spreadsheetId, new Dictionary<int, string>(), rows.Select(r => r.SheetRow));
+            return rows;
+        }
+
         // ------------------------------------------------------------------
         // Sheet -> plan. Pure logic so it can be tested without files or Google.
         // ------------------------------------------------------------------
@@ -294,11 +339,14 @@ namespace BachFlixNfo.Features
             return rows;
         }
 
-        // Adds rows for files not already on the sheet. Existing rows (and your edits) are left alone.
-        public static int AddResults(SheetsService sheets, string spreadsheetId, IEnumerable<ShadowEpisodeRow> checkedRows)
+        // Adds rows for files not already on the sheet and refreshes rows parked as "show not found"
+        // once their show matches. All other existing rows (and your edits) are left alone.
+        public static int AddResults(SheetsService sheets, string spreadsheetId, IEnumerable<ShadowEpisodeRow> checkedRows, out int refreshed)
         {
+            var checkedList = checkedRows.ToList();
             var existing = ReadSheet(sheets, spreadsheetId);
-            var newRows = NewRows(checkedRows, existing.Select(r => r.FullPath).ToList());
+            refreshed = WriteRefreshedRows(sheets, spreadsheetId, RefreshedRows(checkedList, existing));
+            var newRows = NewRows(checkedList, existing.Select(r => r.FullPath).ToList());
             for (int i = 0; i < newRows.Count; i += 500)
             {
                 var body = new ValueRange { Values = newRows.Skip(i).Take(500).ToList() };
@@ -308,6 +356,30 @@ namespace BachFlixNfo.Features
                 append.Execute();
             }
             return newRows.Count;
+        }
+
+        private static int WriteRefreshedRows(SheetsService sheets, string spreadsheetId, IDictionary<int, IList<object>> refreshed)
+        {
+            if (refreshed.Count == 0) return 0;
+            var headerRows = sheets.Spreadsheets.Values.Get(spreadsheetId, "'" + SheetName + "'!A1:Z1").Execute().Values;
+            if (headerRows == null || headerRows.Count == 0) return 0;
+            var header = headerRows[0].Select(v => Convert.ToString(v).Trim()).ToList();
+
+            string[] columns = { "Skip", "Confidence", "New Title", "Why", "Show", "Result" };
+            var sheetColumns = columns.ToDictionary(c => c, c => header.FindIndex(h => h.Equals(c, StringComparison.OrdinalIgnoreCase)));
+            if (sheetColumns.Values.Any(i => i < 0)) return 0;   // a column was renamed: leave the rows alone
+
+            var updates = new List<ValueRange>();
+            foreach (var row in refreshed)
+                foreach (string column in columns)
+                    updates.Add(new ValueRange
+                    {
+                        Range = "'" + SheetName + "'!" + SheetHeaderMapping.ColumnLetter(sheetColumns[column]) + row.Key,
+                        Values = new List<IList<object>> { new List<object> { row.Value[Array.IndexOf(Headers, column)] } }
+                    });
+            for (int i = 0; i < updates.Count; i += 500)
+                sheets.Spreadsheets.Values.BatchUpdate(new BatchUpdateValuesRequest { ValueInputOption = "RAW", Data = updates.Skip(i).Take(500).ToList() }, spreadsheetId).Execute();
+            return refreshed.Count;
         }
 
         // Writes Result notes first, then deletes finished rows bottom-up so row numbers stay valid.

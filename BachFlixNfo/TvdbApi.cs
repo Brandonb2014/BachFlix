@@ -179,6 +179,15 @@ namespace TvdbApiCall
             return Number((string)matches[0]["tvdb_id"], "series ID", false);
         }
 
+        // Title search, best matches first. Each result has tvdb_id, name, year and translations.
+        internal IList<JObject> SearchSeries(string title, int limit)
+        {
+            var json = Get("search?type=series&limit=" + limit + "&query=" + Uri.EscapeDataString(title), TvdbFailure.SeriesNotFound);
+            var results = json["data"] as JArray;
+            if (results == null) throw InvalidShape("series search");
+            return results.OfType<JObject>().Take(limit).ToList();
+        }
+
         internal JObject GetSeriesDetails(string id)
         {
             var json = Get("series/" + Number(id, "series ID", false) + "/extended", TvdbFailure.SeriesNotFound);

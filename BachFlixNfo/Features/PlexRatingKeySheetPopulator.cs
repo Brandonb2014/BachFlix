@@ -396,23 +396,51 @@ namespace BachFlixNfo.Features
                 int timeoutSeconds = Math.Max(30, opt.PlexRequestTimeoutSeconds);
                 http.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
 
-                // Ask Plex to include GUIDs in the section listing if supported.
-                // If Plex doesn't include Guid nodes, we'll still have ratingKeys and can fall back later (not implemented here).
-                string url =
-                    $"{opt.PlexBaseUrl.TrimEnd('/')}/library/sections/{opt.MoviesSectionId}/all" +
-                    $"?type=1&includeGuids=1&X-Plex-Token={Uri.EscapeDataString(opt.PlexToken)}";
+                // Ask only for what we need (ratingKey + Guid IDs) and fetch in pages. The full listing carries
+                // media/stream info, cast, genres etc. for every movie, which makes Plex take minutes to answer
+                // and gives no progress while it does.
+                const int pageSize = 500;
+                const string excludeElements =
+                    "Media,Genre,Country,Director,Writer,Producer,Role,Collection,Label,Field,Similar,Image,UltraBlurColors,Rating";
+                const string excludeFields = "summary,tagline,file";
+                string token = Uri.EscapeDataString(opt.PlexToken);
 
-                string xml = await GetPlexStringWithRetryAsync(
-                    http,
-                    url,
-                    Math.Max(1, opt.PlexGetMaxAttempts),
-                    "Plex movie-library listing",
-                    log).ConfigureAwait(false);
+                int start = 0;
+                int? totalSize = null;
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                var videos = new List<XElement>();
 
-                var doc = XDocument.Parse(xml);
+                while (true)
+                {
+                    string url =
+                        $"{opt.PlexBaseUrl.TrimEnd('/')}/library/sections/{opt.MoviesSectionId}/all" +
+                        $"?type=1&includeGuids=1&excludeElements={excludeElements}&excludeFields={excludeFields}" +
+                        $"&X-Plex-Container-Start={start}&X-Plex-Container-Size={pageSize}&X-Plex-Token={token}";
 
-                var videos = doc.Descendants()
-                                .Where(e => e.Name.LocalName == "Video");
+                    string xml = await GetPlexStringWithRetryAsync(
+                        http,
+                        url,
+                        Math.Max(1, opt.PlexGetMaxAttempts),
+                        $"Plex movie-library listing (movies {start + 1}-{start + pageSize})",
+                        log).ConfigureAwait(false);
+
+                    var doc = XDocument.Parse(xml);
+                    if (totalSize == null &&
+                        int.TryParse(doc.Root?.Attribute("totalSize")?.Value, out int ts))
+                        totalSize = ts;
+
+                    var page = doc.Descendants().Where(e => e.Name.LocalName == "Video").ToList();
+                    videos.AddRange(page);
+                    start += page.Count;
+
+                    log?.Invoke(
+                        "data",
+                        $"  Plex movies fetched: {start}{(totalSize.HasValue ? "/" + totalSize.Value : "")} ({timer.Elapsed.TotalSeconds:0}s)",
+                        1);
+
+                    if (page.Count == 0) break;
+                    if (totalSize.HasValue ? start >= totalSize.Value : page.Count < pageSize) break;
+                }
 
                 foreach (var v in videos)
                 {
@@ -465,9 +493,18 @@ namespace BachFlixNfo.Features
                         .Distinct()
                         .ToList();
 
+                    log?.Invoke(
+                        "warning",
+                        $"  Plex listing had no IMDB/TMDB IDs; looking up {ratingKeys.Count} movies one by one (slower)...",
+                        1);
+
                     // Limit concurrency so we don't hammer Plex
                     var gate = new SemaphoreSlim(8);
                     var tasks = new List<Task>();
+                    var idxLock = new object();
+                    int done = 0;
+                    int lastLoggedAt = 0;
+                    var fallbackTimer = System.Diagnostics.Stopwatch.StartNew();
 
                     foreach (var rk in ratingKeys)
                     {
@@ -485,19 +522,22 @@ namespace BachFlixNfo.Features
                                     .Select(g => (g.Attribute("id")?.Value ?? "").Trim())
                                     .Where(s => !string.IsNullOrWhiteSpace(s));
 
-                                foreach (var guid in guidNodes)
+                                lock (idxLock)
                                 {
-                                    if (guid.StartsWith("imdb://", StringComparison.OrdinalIgnoreCase))
+                                    foreach (var guid in guidNodes)
                                     {
-                                        string imdb = NormalizeImdb(guid.Substring("imdb://".Length));
-                                        if (!string.IsNullOrWhiteSpace(imdb) && !idx.ImdbToRatingKey.ContainsKey(imdb))
-                                            idx.ImdbToRatingKey[imdb] = rk;
-                                    }
-                                    else if (guid.StartsWith("tmdb://", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        string tmdb = NormalizeTmdb(guid.Substring("tmdb://".Length));
-                                        if (!string.IsNullOrWhiteSpace(tmdb) && !idx.TmdbToRatingKey.ContainsKey(tmdb))
-                                            idx.TmdbToRatingKey[tmdb] = rk;
+                                        if (guid.StartsWith("imdb://", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            string imdb = NormalizeImdb(guid.Substring("imdb://".Length));
+                                            if (!string.IsNullOrWhiteSpace(imdb) && !idx.ImdbToRatingKey.ContainsKey(imdb))
+                                                idx.ImdbToRatingKey[imdb] = rk;
+                                        }
+                                        else if (guid.StartsWith("tmdb://", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            string tmdb = NormalizeTmdb(guid.Substring("tmdb://".Length));
+                                            if (!string.IsNullOrWhiteSpace(tmdb) && !idx.TmdbToRatingKey.ContainsKey(tmdb))
+                                                idx.TmdbToRatingKey[tmdb] = rk;
+                                        }
                                     }
                                 }
                             }
@@ -507,6 +547,21 @@ namespace BachFlixNfo.Features
                             }
                             finally
                             {
+                                int n = Interlocked.Increment(ref done);
+                                if (n == ratingKeys.Count || n - Volatile.Read(ref lastLoggedAt) >= 250)
+                                {
+                                    lock (idxLock)
+                                    {
+                                        if (n == ratingKeys.Count || n - lastLoggedAt >= 250)
+                                        {
+                                            lastLoggedAt = n;
+                                            log?.Invoke(
+                                                "data",
+                                                $"  Looked up {n}/{ratingKeys.Count} movies ({fallbackTimer.Elapsed.TotalSeconds:0}s)",
+                                                1);
+                                        }
+                                    }
+                                }
                                 gate.Release();
                             }
                         }));

@@ -311,6 +311,33 @@ namespace BachFlixNfo.Features
         }
     }
 
+    // Every episode file under a show's folders (options 61 and 57t). Throws if any folder can't be listed.
+    internal static class TvEpisodeInventory
+    {
+        internal static List<TvEpisodeFile> Collect(ITvMediaFileSystem files, IEnumerable<string> directories, CancellationToken cancellation)
+        {
+            var inventory = new Dictionary<string, TvEpisodeFile>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pending = new Stack<string>(directories.Reverse());
+            while (pending.Count > 0)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                string directory = files.CanonicalPath(pending.Pop());
+                if (!visited.Add(directory)) continue;
+                foreach (string path in files.Files(directory))
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    if (!TvEpisodeSelection.IsEpisode(path)) continue;
+                    string canonical = files.CanonicalPath(path);
+                    if (!inventory.ContainsKey(canonical)) inventory.Add(canonical, files.Metadata(canonical));
+                }
+                foreach (string child in files.Directories(directory))
+                    if (!TvEpisodeSelection.ExcludedDirectory(Path.GetFileName(child))) pending.Push(child);
+            }
+            return inventory.Values.ToList();
+        }
+    }
+
     internal sealed class TvMediaScanResult
     {
         internal bool Success;
@@ -330,27 +357,8 @@ namespace BachFlixNfo.Features
         internal TvMediaScanResult Scan(TvMediaShow show, IList<string> directories, bool force, CancellationToken cancellation)
         {
             var result = new TvMediaScanResult();
-            var inventory = new Dictionary<string, TvEpisodeFile>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var pending = new Stack<string>(directories.Reverse());
-            try
-            {
-                while (pending.Count > 0)
-                {
-                    cancellation.ThrowIfCancellationRequested();
-                    string directory = files.CanonicalPath(pending.Pop());
-                    if (!visited.Add(directory)) continue;
-                    foreach (string path in files.Files(directory))
-                    {
-                        cancellation.ThrowIfCancellationRequested();
-                        if (!TvEpisodeSelection.IsEpisode(path)) continue;
-                        string canonical = files.CanonicalPath(path);
-                        if (!inventory.ContainsKey(canonical)) inventory.Add(canonical, files.Metadata(canonical));
-                    }
-                    foreach (string child in files.Directories(directory))
-                        if (!TvEpisodeSelection.ExcludedDirectory(Path.GetFileName(child))) pending.Push(child);
-                }
-            }
+            Dictionary<string, TvEpisodeFile> inventory;
+            try { inventory = TvEpisodeInventory.Collect(files, directories, cancellation).ToDictionary(f => f.FullPath, StringComparer.OrdinalIgnoreCase); }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) { result.Error = "Incomplete directory/file inventory: " + ex.Message; return result; }
             result.Discovered = inventory.Count;

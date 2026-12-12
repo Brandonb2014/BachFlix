@@ -53,6 +53,26 @@ internal static class TvEpisodeReviewTests
             var again = TvEpisodeReview.NewRows(new[] { green, yellow }, new List<string> { (string)g[6] });
             Check(again.Count == 1, "files already on the sheet are not added twice");
 
+            // --- Rows parked as "show not found" refresh once the show matches
+            string nf = TvEpisodeShadowRun.ShowNotFoundReason;
+            string parkedPath = Wa + "Show (2020) - S01E02 - The Long Night.mkv";
+            var matched = new ShadowEpisodeRow
+            {
+                ShowName = "Show (2020)", SourceFile = parkedPath, ProposedPath = @"Season 01\Show (2020) - S01E02 - The Long Night.mkv",
+                Match = new EpisodeMatchResult { Confidence = EpisodeConfidence.Green, Reason = "title match" }
+            };
+            var refreshed = TvEpisodeReview.RefreshedRows(new[] { matched }, new[]
+            {
+                new ReviewRow { SheetRow = 2, Skip = "X", Why = "show not found in DB sheet (would ask you to pick it on TVDB once)", FullPath = parkedPath },
+                new ReviewRow { SheetRow = 3, Skip = "", Why = nf, FullPath = parkedPath },
+                new ReviewRow { SheetRow = 4, Skip = "X", Why = nf, NewTitle = "My Title", FullPath = parkedPath },
+                new ReviewRow { SheetRow = 5, Skip = "X", Why = "title matched nothing", FullPath = parkedPath },
+            });
+            Check(refreshed.Count == 2 && refreshed.ContainsKey(2) && refreshed.ContainsKey(3), "show-not-found rows without a New Title refresh, Skip cleared or not: " + string.Join(",", refreshed.Keys));
+            Check(refreshed.ContainsKey(2) && (string)refreshed[2][0] == "" && (string)refreshed[2][3] == "Show (2020) - S01E02 - The Long Night", "refreshed row gets the new match");
+            var stillUnknown = new ShadowEpisodeRow { ShowName = "Show", SourceFile = parkedPath, Match = new EpisodeMatchResult { Confidence = EpisodeConfidence.Red, Reason = nf } };
+            Check(TvEpisodeReview.RefreshedRows(new[] { stillUnknown }, new[] { new ReviewRow { SheetRow = 2, Skip = "X", Why = nf, FullPath = parkedPath } }).Count == 0, "still-unknown show stays parked");
+
             // --- Planning a rename
             string video = Wa + "Show () - S01E01 - The Long Night.mkv";
             var files = new[] { video, Wa + "Show () - S01E01 - The Long Night.en.srt", Wa + "Show () - S01E01 - The Long Night.en.cc.srt", Wa + "Show () - S01E03 - Other.mkv" };
@@ -128,6 +148,8 @@ internal static class TvEpisodeReviewTests
             TvEpisodeReview.CheckReplacementCoverage(both);
             Check(h1.Ok && h2.Ok, "both halves approved -> the old double episode can go: " + h1.Problem + " / " + h2.Problem);
 
+            GoneRows();
+            ShowPicks();
             DbRules();
         }
         catch (Exception ex)
@@ -137,6 +159,58 @@ internal static class TvEpisodeReviewTests
         }
         Console.WriteLine(failures == 0 ? "All TV episode review tests passed." : failures + " failure(s).");
         return failures == 0 ? 0 : 1;
+    }
+
+    private static void GoneRows()
+    {
+        string file = Wa + "Show () - S01E01 - X.mkv";
+        string area = @"\\QUADPLEX\S\Working Area";
+        Check(TvEpisodeReview.IsGone(file, f => false, d => d == area), "missing file in a reachable Working Area is gone");
+        Check(TvEpisodeReview.IsGone(@"\\QUADPLEX\\S\\Working Area\Hulu\Show\S01\a.mkv", f => false, d => d == area), "doubled backslashes are fine");
+        Check(!TvEpisodeReview.IsGone(file, f => f == file, d => true), "file still there is kept");
+        Check(!TvEpisodeReview.IsGone(file, f => false, d => false), "unreachable share is kept");
+        Check(!TvEpisodeReview.IsGone(file, f => false, d => d == @"\\QUADPLEX\S"), "share up but Working Area missing is kept");
+        Check(!TvEpisodeReview.IsGone("", f => false, d => true), "row without a path is kept");
+    }
+
+    private static void ShowPicks()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "TvShowPicks_" + Guid.NewGuid().ToString("N"));
+        string json = Path.Combine(dir, "picks.json");
+        try
+        {
+            var euphoria = new KnownTvShow { TvdbId = "360261", Name = "Euphoria (US) (2019)" };
+            var db = new[] { new KnownTvShow { TvdbId = "5", Name = "Star Wars (2008)" }, euphoria, new KnownTvShow { TvdbId = "6", Name = "Friends (1994)" } };
+            var other = new KnownTvShow { TvdbId = "7000", Name = "Euphoria (NO) (2012)" };
+            string searched = null;
+            Func<TvShowPicks, string, string[], KnownTvShow> ask = (p, folder, answers) =>
+            {
+                var queue = new Queue<string>(answers);
+                return p.Ask(folder, new[] { "a.mkv" }, db, q => { searched = q; return new List<KnownTvShow> { euphoria, other }; },
+                    id => new KnownTvShow { TvdbId = id == "360261" ? id : "9999", Name = "Loaded " + id }, (k, m) => { }, () => queue.Count > 0 ? queue.Dequeue() : null);
+            };
+
+            Check(TvShowPicks.Suggestions("Euphoria", db).Single().TvdbId == "360261", "(US) (2019) ignored for suggestions");
+            Check(TvShowPicks.Suggestions("Star Wars Vintage_ Clone Wars", db).Single().TvdbId == "5", "shorter DB title suggested");
+            Check(ask(new TvShowPicks(json), "Euphoria", new string[0]) == null && !File.Exists(json), "no input: nothing remembered");
+            Check(ask(new TvShowPicks(json), "Euphoria", new[] { "1" }).Name == "Euphoria (US) (2019)", "DB suggestion is first");
+            var saved = new TvShowPicks(json);
+            Check(saved.Find("euphoria").TvdbId == "360261", "pick survives a restart");
+            Check(ask(saved, "A", new[] { "2", "" }).Name == "Euphoria (NO) (2012)", "Enter accepts a TVDB name");
+            Check(ask(saved, "B", new[] { "2", "b", "2", "Euphoria Norway (2012)" }).Name == "Euphoria Norway (2012)", "back, then own name");
+            Check(ask(saved, "C", new[] { "99", "" }) == null && searched == "99" && !saved.Contains("C"), "out-of-list number is searched, not loaded as an ID");
+            Check(ask(saved, "D", new[] { "https://thetvdb.com/series/some-show", "" }).Name == "Loaded some-show", "TVDB link");
+            Check(ask(saved, "E", new[] { "360261" }).Name == "Euphoria (US) (2019)", "typed ID already in the DB uses the DB name");
+            Check(ask(saved, "F", new[] { "x" }) == null && new TvShowPicks(json).Contains("F") && saved.Find("F") == null, "x is remembered as never ask");
+            Check(new TvShowPicks(json).Find("A").TvdbId == "7000", "earlier picks kept");
+            Check(ask(saved, "Idaho College Murders", new[] { "m" }) == null && new TvShowPicks(json).IsMovie("Idaho College Murders")
+                && new TvShowPicks(json).Find("Idaho College Murders") == null && !new TvShowPicks(json).IsMovie("F"), "m is remembered as a movie");
+
+            Func<string, KnownTvShow> none = n => null;
+            Check(TvEpisodeShadowRun.ResolveShow("Euphoria", new[] { "Euphoria () - S03E04 - Kitty.mkv" }, none, saved.Find, (k, m) => { }).TvdbId == "360261", "pick used when the DB lookup fails");
+            Check(TvEpisodeShadowRun.ResolveShow("Euphoria", new[] { "Euphoria (2012) - S01E01 - X.mkv" }, none, saved.Find, (k, m) => { }) == null, "a file naming another year overrides the pick");
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
     private static Dictionary<string, string> DbRow(string res, string fmt, string streamFab, string note, string locations)

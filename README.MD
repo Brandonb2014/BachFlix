@@ -44,6 +44,17 @@ TV media updates are available as **61 - Update TV Show Resolution and Format
 (Smart Scan)** under DB Sheet, with **61f** for a force rescan. See
 [cache behavior, safeguards, usage and tests](TV_MEDIA_SMART_SCAN.md).
 
+TV episode file health is available as **57t** under Misc. It runs the 57/57s FFmpeg
+check on every episode in the DB sheet's Found Locations, newest files first, and
+skips any episode already checked unless its size or modified time changed (results:
+`%LOCALAPPDATA%\BachFlixNfo\TvEpisodeHealth.jsonl`). Add a **File Health** header to
+DB row 2 to get `BAD: S01E03, ...`, `WARNING: ...`, `OK`, or blank (not fully checked
+yet) per show. Each BAD episode is also listed in the **TV Episode Health** sheet; put
+an X in **Ignore** for a file you've watched and are happy with.
+At the prompt, paste or drag in a show folder, season folder or episode file to check
+only that path; everything in it is checked again, even if already done.
+Tests: `tests/Run-TvEpisodeHealthTests.ps1`.
+
 Missing-episode tracking is available as **28m — Tally Missing Episodes (preview
 only)** under DB Sheet. **28mu** is the explicit **LIVE UPDATE** option. The
 `--missing-episodes-preview` command remains read-only; the separate
@@ -70,6 +81,12 @@ Provider aliases live in `BachFlixNfo/Features/OutputMediaFolders.cs`.
 `Amazon` maps to `Prime` for working-area paths and subsequent sheet updates;
 matching ignores case. Other provider names pass through unchanged. Add further
 aliases there when StreamFab and the sheet use different names.
+
+TV folders that can't be found in the DB sheet are asked about at the start of 55m.
+Pick a suggestion or type a TVDB ID, link or title; the answer is remembered in
+`%LOCALAPPDATA%\BachFlixNfo\TvShowPicks.json` (delete an entry to be asked again).
+55m and 55r also remove **TV Episode Review** rows whose file is gone (for example
+renamed with FileBot), even with an X in Skip, as long as its share is reachable.
 
 Put unfinished items inside a folder named **Skip**. Both discovery and cleanup
 ignore `Skip` (case-insensitive), `.sync`, and directory links/junctions. If a
