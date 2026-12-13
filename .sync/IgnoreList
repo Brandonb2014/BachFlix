@@ -13,12 +13,14 @@ lost+found
 .DocumentRevisions-V100
 .TemporaryItems
 .fseventsd
+.icloud
 .iCloud
 .DS_Store
 .DS_Store?
 .Spotlight-V100
 .Trashes
 .Trash-*
+.trashed-*
 ~*
 *~
 .~lock.*

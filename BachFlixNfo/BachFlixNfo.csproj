@@ -86,6 +86,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="BachFlixNfo.cs" />
+    <Compile Include="Features\AngelFileNames.cs" />
     <Compile Include="Features\TvEpisodeMediaScanner.cs" />
     <Compile Include="Features\TvEpisodeMediaSheetRunner.cs" />
     <Compile Include="Features\TvMediaScanReport.cs" />

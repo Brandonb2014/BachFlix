@@ -1663,6 +1663,7 @@ namespace SheetsQuickstart
                     DisplayMessage("info", "Fill in the TV Show possible record sources. Let's go!");
 
                     IList<IList<Object>> tvShowData = CallGetData(tvShowStreamingProviderSheetVariables, DB_TITLE_RANGE, DB_DATA_RANGE);
+                    AddOptionalSheetColumn(tvShowStreamingProviderSheetVariables, DB_TITLE_RANGE, BachFlixNfo.Features.TvEpisodeHealthSheet.DbHeader);
                     FillInTvShowStreamingProviders(tvShowData, tvShowStreamingProviderSheetVariables);
                 }
                 else if (choice.Equals(addAllActorsCredits))
@@ -4406,6 +4407,9 @@ namespace SheetsQuickstart
         {
             if (string.IsNullOrWhiteSpace(title)) return string.Empty;
 
+            // 0) Angel Studios: "Watch Indivisible on Angel" -> "Indivisible"
+            title = BachFlixNfo.Features.AngelFileNames.StripWrapper(title);
+
             // 1) Replace StreamFab underscores with spaces
             title = title.Replace('_', ' ');
 
@@ -6584,6 +6588,10 @@ namespace SheetsQuickstart
 
         private static void Run55m_RenameMoviesFirst_ThenMove(Dictionary<string, int> dbSheetVariables)
         {
+            // 0) Angel Studios names its downloads "Watch <Title> on Angel": clean them up before scanning.
+            int angelRenamed = BachFlixNfo.Features.AngelFileNames.CleanUpOutputFolders(Get55mSourceRoots(), (level, text) => DisplayMessage(level, text));
+            if (angelRenamed > 0) DisplayMessage("success", "Cleaned up " + angelRenamed + " Angel Studios file name(s).", 1);
+
             // 1) Scan output folders for Movies + TV shows
             DisplayMessage("info", "Step 1/4: Scanning output folders for Movies and TV shows (excluding Skip)...", 1);
 
@@ -11982,8 +11990,9 @@ namespace SheetsQuickstart
                 bool resolutionIs1080p = GetResolutionValue(resolution) == 1080;
                 bool formatIsMkv = string.Equals(tvShowFormat, "mkv", StringComparison.OrdinalIgnoreCase);
                 bool hasMissingEpisodes = HasMissingEpisodes(GetSheetCell(row, sheetVariables, "Missing Episodes"));
+                bool hasBadEpisodes = HasBadEpisodes(GetSheetCell(row, sheetVariables, BachFlixNfo.Features.TvEpisodeHealthSheet.DbHeader));
 
-                if (!streamFabRecorded || !resolutionIs1080p || !formatIsMkv || hasMissingEpisodes)
+                if (!streamFabRecorded || !resolutionIs1080p || !formatIsMkv || hasMissingEpisodes || hasBadEpisodes)
                 {
                     filteredData.Add(row);
                 }
@@ -12009,7 +12018,16 @@ namespace SheetsQuickstart
 
                 DisplayMessage("default", $"{currentCheckRow} of {filteredData.Count} | ", 0);
                 DisplayMessage("log", "Checking for: ", 0);
-                DisplayMessage("info", seriesName);
+                string fileHealth = GetSheetCell(filteredRow, sheetVariables, BachFlixNfo.Features.TvEpisodeHealthSheet.DbHeader);
+                if (HasBadEpisodes(fileHealth))
+                {
+                    DisplayMessage("info", seriesName, 0);
+                    DisplayMessage("error", " (re-record " + fileHealth.Trim() + ")");
+                }
+                else
+                {
+                    DisplayMessage("info", seriesName);
+                }
                 currentCheckRow++;
 
                 dynamic tmdbResponse = TmdbApi.TvGetWatchProvidersByTvdbId(tvdbId);
@@ -12097,6 +12115,31 @@ namespace SheetsQuickstart
 
             int count;
             return int.TryParse(value.Replace(",", ""), out count) ? count > 0 : true;
+        }
+
+        // 57t writes "BAD: S01E04, ..." to the DB File Health column; episodes marked Ignore aren't listed.
+        private static bool HasBadEpisodes(string fileHealth)
+        {
+            return (fileHealth ?? "").Trim().StartsWith("BAD", StringComparison.Ordinal);
+        }
+
+        // Maps a column that may not exist yet, without the missing-column stop CallGetData does.
+        private static void AddOptionalSheetColumn(Dictionary<string, int> sheetVariables, string titleRowDataRange, string columnName)
+        {
+            IList<IList<Object>> titleData = GetData(titleRowDataRange);
+            if (titleData == null || titleData.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < titleData[0].Count; i++)
+            {
+                if (string.Equals(Convert.ToString(titleData[0][i]).Trim(), columnName, StringComparison.OrdinalIgnoreCase))
+                {
+                    sheetVariables[columnName] = i;
+                    return;
+                }
+            }
         }
 
         private static int GetResolutionValue(string resolution)
