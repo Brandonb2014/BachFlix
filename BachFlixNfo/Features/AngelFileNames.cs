@@ -15,9 +15,10 @@ namespace BachFlixNfo.Features
     // StreamFab-style "Show\S02\Show S02E03 Title.mp4" folder so the TV episode check picks them up.
     internal static class AngelFileNames
     {
-        // "Watch " ... " on Angel", with an optional " (1)" a browser adds for a second download.
+        // "Watch " ... " on Angel", with an optional " (1)" a browser adds for a second download,
+        // or the empty " ()" the recorder puts on episodes.
         private static readonly Regex Wrapper = new Regex(
-            @"^\s*Watch\s+(?<name>.+?)\s+on\s+Angel(?:\s*\(\d+\))?\s*$",
+            @"^\s*Watch\s+(?<name>.+?)\s+on\s+Angel(?:\s*\(\s*\d{0,2}\s*\))?\s*$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         // "<show> S2E3<sep><title>", the title is optional.
@@ -108,17 +109,82 @@ namespace BachFlixNfo.Features
                     try { folders.AddRange(Directory.GetDirectories(provider).Where(d => Directory.GetDirectories(d).Length == 0)); }
                     catch (Exception ex) { log("warning", "Could not read " + provider + ": " + ex.Message); }
 
+                    // The recorder saves Angel downloads in its YouTube folder, and the folder name becomes the
+                    // Record Source, so move them into an "Angel Studios" folder next to it.
+                    string angelProvider = Path.Combine(Path.GetDirectoryName(provider.TrimEnd('\\', '/')), RecordSource);
+
                     foreach (string folder in folders)
                     {
-                        string[] files;
-                        try { files = Directory.GetFiles(folder); }
-                        catch { continue; }
-                        foreach (string video in files.Where(IsVideo))
-                            if (CleanUpOne(video, provider, folder, files, log)) renamed++;
+                        bool loose = SamePath(folder, provider);
+                        renamed += CleanUpFolder(folder, log, n => n.IsEpisode
+                            // Episodes go into Show\S02\ under the provider folder, like StreamFab saves shows.
+                            ? Path.Combine(angelProvider, n.Title, SeasonFolder(n))
+                            // A loose movie stays loose; a movie in its own folder keeps a folder (Angel name cleaned up).
+                            : loose ? angelProvider : Path.Combine(angelProvider, FolderName(folder)));
                     }
                 }
             }
             return renamed;
+        }
+
+        // Angel files an earlier 55m already moved into a movie Working Area (Working Area\<Service>\<Folder>\).
+        // Episodes go to the TV Working Area for the show's letter, movies to the movie Working Area for the
+        // title's letter, both under "Angel Studios". The roots come from Program's drive mapping.
+        public static int CleanUpMovieWorkingAreas(IEnumerable<string> movieWorkingRoots,
+            Func<string, string> tvWorkingRootFor, Func<string, string> movieWorkingRootFor, Action<string, string> log)
+        {
+            int renamed = 0;
+            foreach (string root in movieWorkingRoots)
+            {
+                try
+                {
+                    if (!Directory.Exists(root)) continue;
+                    foreach (string service in Directory.GetDirectories(root))
+                    {
+                        foreach (string folder in Directory.GetDirectories(service))
+                        {
+                            int count = CleanUpFolder(folder, log, n => n.IsEpisode
+                                ? Path.Combine(tvWorkingRootFor(n.Title), RecordSource, n.Title, SeasonFolder(n))
+                                : Path.Combine(movieWorkingRootFor(n.Title), RecordSource, FolderName(folder)));
+                            if (count == 0) continue;
+                            renamed += count;
+                            if (!Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log("warning", "[ANGEL] Could not check movie Working Area " + root + ": " + ex.Message);
+                }
+            }
+            return renamed;
+        }
+
+        private static int CleanUpFolder(string folder, Action<string, string> log, Func<AngelName, string> targetFolderFor)
+        {
+            string[] files;
+            try { files = Directory.GetFiles(folder); }
+            catch { return 0; }
+            int renamed = 0;
+            foreach (string video in files.Where(IsVideo))
+                if (CleanUpOne(video, files, targetFolderFor, log)) renamed++;
+            return renamed;
+        }
+
+        private static bool SamePath(string a, string b)
+        {
+            return string.Equals(a.TrimEnd('\\', '/'), b.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string SeasonFolder(AngelName n)
+        {
+            return "S" + n.Season.Value.ToString("00");
+        }
+
+        // "Watch Indivisible on Angel" -> "Indivisible" for a folder name; other names stay as they are.
+        private static string FolderName(string folder)
+        {
+            return StripWrapper(Path.GetFileName(folder.TrimEnd('\\', '/')));
         }
 
         private static bool IsVideo(string path)
@@ -127,32 +193,14 @@ namespace BachFlixNfo.Features
             return VideoExtensions.Any(v => string.Equals(v, ext, StringComparison.OrdinalIgnoreCase));
         }
 
-        private static bool CleanUpOne(string video, string provider, string folder, string[] folderFiles, Action<string, string> log)
+        private static bool CleanUpOne(string video, string[] folderFiles, Func<AngelName, string> targetFolderFor, Action<string, string> log)
         {
             string baseName = Path.GetFileNameWithoutExtension(video);
             AngelName parsed;
             if (!TryParse(baseName, out parsed)) return false;
 
-            // The recorder saves Angel downloads in its YouTube folder, and the folder name becomes the
-            // Record Source, so move them into an "Angel Studios" folder next to it.
-            string angelProvider = Path.Combine(Path.GetDirectoryName(provider.TrimEnd('\\', '/')), RecordSource);
-
-            string targetFolder;
-            string newBase;
-            if (parsed.IsEpisode)
-            {
-                // Episodes go into Show\S02\ under the provider folder, like StreamFab saves shows.
-                targetFolder = Path.Combine(angelProvider, parsed.Title, "S" + parsed.Season.Value.ToString("00"));
-                newBase = EpisodeFileName(parsed);
-            }
-            else
-            {
-                // A loose movie stays loose; a movie in its own folder keeps a folder (with the Angel name cleaned up).
-                targetFolder = string.Equals(folder.TrimEnd('\\', '/'), provider.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
-                    ? angelProvider
-                    : Path.Combine(angelProvider, StripWrapper(Path.GetFileName(folder.TrimEnd('\\', '/'))));
-                newBase = parsed.Title;
-            }
+            string targetFolder = targetFolderFor(parsed);
+            string newBase = parsed.IsEpisode ? EpisodeFileName(parsed) : parsed.Title;
 
             // The video plus anything named after it: "name.srt", "name.en.srt", "name.jpg"...
             var moves = folderFiles
@@ -178,8 +226,7 @@ namespace BachFlixNfo.Features
                 return false;
             }
 
-            string shown = Path.Combine(targetFolder, newBase + Path.GetExtension(video)).Substring(Path.GetDirectoryName(angelProvider).Length + 1);
-            log("success", "[ANGEL] " + Path.GetFileName(video) + "  ->  " + shown);
+            log("success", "[ANGEL] " + Path.GetFileName(video) + "  ->  " + Path.Combine(targetFolder, newBase + Path.GetExtension(video)));
             return true;
         }
     }

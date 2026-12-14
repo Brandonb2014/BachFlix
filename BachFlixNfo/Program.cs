@@ -6590,6 +6590,13 @@ namespace SheetsQuickstart
         {
             // 0) Angel Studios names its downloads "Watch <Title> on Angel": clean them up before scanning.
             int angelRenamed = BachFlixNfo.Features.AngelFileNames.CleanUpOutputFolders(Get55mSourceRoots(), (level, text) => DisplayMessage(level, text));
+            // ...and the ones an earlier 55m already moved into a movie Working Area (episodes go to the TV Working Area).
+            string unusedLabel;
+            angelRenamed += BachFlixNfo.Features.AngelFileNames.CleanUpMovieWorkingAreas(
+                DriveMapping.GetMovieWorkingAreaRoots(),
+                show => DriveMapping.GetTvWorkingAreaRoot(GetSortLetter(show), out unusedLabel),
+                title => DriveMapping.GetMovieWorkingAreaRoot(GetSortLetter(title), out unusedLabel),
+                (level, text) => DisplayMessage(level, text));
             if (angelRenamed > 0) DisplayMessage("success", "Cleaned up " + angelRenamed + " Angel Studios file name(s).", 1);
 
             // 1) Scan output folders for Movies + TV shows
